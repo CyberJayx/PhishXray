@@ -1,0 +1,7 @@
+From: Alice Example <alice@example.com>
+To: bob@example.com
+Subject: Team lunch Friday
+Authentication-Results: mx.example.com; spf=pass dkim=pass dmarc=pass
+Content-Type: text/plain; charset=utf-8
+
+Hi Bob, lunch at noon on Friday? Details: https://example.com/calendar

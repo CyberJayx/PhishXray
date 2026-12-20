@@ -1,0 +1,10 @@
+From: PayPal Security Team <alert@paypa1-secure.xyz>
+Reply-To: help@secure-bank-update.xyz
+Return-Path: <bounce@c2-server.example>
+To: analyst@example.com
+Subject: URGENT: Account suspended - verify now within 24 hours
+Authentication-Results: mx.example.com; spf=fail dkim=none dmarc=fail
+Content-Type: text/plain; charset=utf-8
+
+Unusual activity detected. Confirm your identity immediately:
+http://paypa1-secure.xyz/login
