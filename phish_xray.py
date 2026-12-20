@@ -1,161 +1,275 @@
+#!/usr/bin/env python3
+"""PhishXray - phishing email / URL triage for SOC analysts (Cyberjay).
 
-"""
-PhishXray - Cyber Security Forensic Desktop Triage Interface.
-Designed for Tier-2 SOC operations to visually parse and isolate email threat vectors.
-"""
+Offline, stdlib-only. Parses a raw email (headers + body) or a bare URL and
+explains every indicator it finds: SPF/DKIM/DMARC results, envelope vs
+visible-From mismatch, Reply-To divergence, display-name impersonation,
+lookalike domains (edit distance vs domains you protect), URL tricks
+(IP hosts, punycode, @-confusion, shorteners, risky TLDs), urgency
+language and risky attachment names. It never fetches URLs or contacts
+anyone - it is a triage aid, not a verdict machine.
 
-import tkinter as tk
-from tkinter import messagebox, scrolledtext
-import re
+Usage:
+  python3 phish_xray.py --demo
+  python3 phish_xray.py message.eml --protected example-bank.com
+  python3 phish_xray.py --url https://example.com/login --json
+  cat message.eml | python3 phish_xray.py -
+"""
+from __future__ import annotations
+
+import argparse
 import json
+import re
+import sys
+from dataclasses import dataclass, field, asdict
+from email import policy
+from email.parser import BytesParser
+from email.utils import parseaddr
+from urllib.parse import urlparse
 
-class PhishXrayUI:
-    def __init__(self, root):
-        self.root = root
-        self.root.title("PhishXray Core - SecOps Forensic Triage")
-        self.root.geometry("850x650")
-        self.root.configure(bg="#121824")  # Deep cyber security dark theme
+RISKY_TLDS = {"xyz", "top", "click", "zip", "mov", "gq", "tk", "ml", "cf", "work", "live", "buzz"}
+SHORTENERS = {"bit.ly", "tinyurl.com", "t.co", "goo.gl", "ow.ly", "is.gd", "rb.gy", "cutt.ly"}
+URGENCY = ["immediate", "urgent", "verify now", "account suspended", "password expires",
+           "action required", "within 24 hours", "unusual activity", "confirm your identity"]
+BRAND_WORDS = ["paypal", "microsoft", "apple", "amazon", "google", "netflix", "bank",
+               "security team", "support team", "helpdesk", "it department"]
+RISKY_EXT = {".exe", ".scr", ".js", ".vbs", ".iso", ".img", ".html", ".htm", ".zip", ".rar", ".docm", ".xlsm"}
+URL_RE = re.compile(r"https?://[^\s<>\"')]+", re.I)
+IP_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
 
-        # --- Top Header ---
-        header = tk.Label(
-            self.root, 
-            text="PHISHXRAY: AUTOMATED FORENSIC HEADER PARSER", 
-            font=("Arial", 14, "bold"), 
-            bg="#1b2234", 
-            fg="#00ffcc", 
-            pady=10
-        )
-        header.pack(fill=tk.X)
 
-        # --- Main Layout Splitter ---
-        main_frame = tk.Frame(self.root, bg="#121824", padx=15, pady=10)
-        main_frame.pack(fill=tk.BOTH, expand=True)
+@dataclass
+class Finding:
+    code: str
+    points: int
+    detail: str
+    explanation: str
 
-        # Left Column: Input Box
-        left_frame = tk.Frame(main_frame, bg="#121824")
-        left_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 10))
 
-        input_label = tk.Label(left_frame, text="Paste Raw Email Text / Header Payload Here:", font=("Arial", 11, "bold"), bg="#121824", fg="#ffffff")
-        input_label.pack(anchor=tk.W, pady=(0, 5))
+@dataclass
+class Report:
+    score: int = 0
+    verdict: str = "LOW"
+    findings: list = field(default_factory=list)
+    urls: list = field(default_factory=list)
+    headers: dict = field(default_factory=dict)
+    auth: dict = field(default_factory=dict)
 
-        self.input_area = scrolledtext.ScrolledText(left_frame, wrap=tk.WORD, width=45, height=25, bg="#1b2234", fg="#ffffff", insertbackground="white", font=("Courier", 10))
-        self.input_area.pack(fill=tk.BOTH, expand=True)
+    def add(self, code, points, detail, explanation):
+        self.findings.append(Finding(code, points, detail, explanation))
 
-        # Populate with an interactive, ready-to-test attack template right out of the box
-        default_mock_data = (
-            "From: Security Alert <spoofed-login@secure-bank-update.xyz>\n"
-            "To: target-victim@enterprise.com\n"
-            "Subject: CRITICAL: Immediate Password Reset Required\n"
-            "Return-Path: <attacker-mailbox@c2-server.net>\n"
-            "Authentication-Results: spf=fail dmarc=fail\n\n"
-            "Please log into our database tracking terminal immediately to update your credentials:\n"
-            "http://malicious-credential-harvest-login.com/auth/login"
-        )
-        self.input_area.insert(tk.END, default_mock_data)
 
-        # Right Column: Visual Findings
-        right_frame = tk.Frame(main_frame, bg="#121824")
-        right_frame.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True, padx=(10, 0))
+def domain_of(addr: str) -> str:
+    _, email = parseaddr(addr or "")
+    return email.rsplit("@", 1)[-1].lower().strip(" >") if "@" in email else ""
 
-        output_label = tk.Label(right_frame, text="Automated Forensic Report:", font=("Arial", 11, "bold"), bg="#121824", fg="#ffffff")
-        output_label.pack(anchor=tk.W, pady=(0, 5))
 
-        self.output_area = scrolledtext.ScrolledText(right_frame, wrap=tk.WORD, width=45, height=25, bg="#1b2234", fg="#00ffcc", font=("Courier", 10))
-        self.output_area.pack(fill=tk.BOTH, expand=True)
-        self.output_area.insert(tk.END, "[*] Waiting for forensic analysis submission...")
+def registrable(host: str) -> str:
+    parts = (host or "").lower().strip(".").split(".")
+    return ".".join(parts[-2:]) if len(parts) >= 2 else host.lower()
 
-        # --- Control Action Buttons Bar ---
-        btn_frame = tk.Frame(self.root, bg="#1b2234", pady=12)
-        btn_frame.pack(fill=tk.X, side=tk.BOTTOM)
 
-        analyze_btn = tk.Button(btn_frame, text="RUN FORENSIC X-RAY", command=self.execute_forensic_analysis, bg="#00ffcc", fg="#121824", font=("Arial", 11, "bold"), activebackground="#00cc99", padx=20)
-        analyze_btn.pack(side=tk.LEFT, padx=20)
+def levenshtein(a: str, b: str) -> int:
+    if a == b:
+        return 0
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[-1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
 
-        clear_btn = tk.Button(btn_frame, text="Clear Window", command=self.clear_fields, bg="#3a4766", fg="#ffffff", font=("Arial", 10), activebackground="#2d374f", padx=15)
-        clear_btn.pack(side=tk.RIGHT, padx=20)
 
-    def clear_fields(self):
-        self.input_area.delete("1.0", tk.END)
-        self.output_area.delete("1.0", tk.END)
-        self.output_area.insert(tk.END, "[*] Interface cleared. Ready for next asset deployment.")
+def lookalike(host: str, protected: list[str]) -> str | None:
+    """Return the protected domain this host imitates, if any."""
+    reg = registrable(host)
+    for p in protected:
+        p = p.lower()
+        if reg == p:
+            return None
+        # brand name embedded in a different domain, e.g. paypal-secure.xyz
+        brand = p.split(".")[0]
+        if brand and brand in reg and reg != p:
+            return p
+        # token-level near miss: paypa1-secure.xyz -> token "paypa1" ~ "paypal"
+        for token in re.split(r"[-_]", reg.split(".")[0]):
+            if token and token != brand and levenshtein(token, brand) <= 1 and len(brand) >= 4:
+                return p
+        if 0 < levenshtein(reg, p) <= 2:
+            return p
+    return None
 
-    def execute_forensic_analysis(self):
-        raw_text = self.input_area.get("1.0", tk.END).strip()
-        if not raw_text:
-            messagebox.showwarning("Execution Error", "Please paste an email payload to scan.")
-            return
 
-        # Simple, high-speed heuristic parsing rules
-        sender = re.search(r"From:\s*(.*)", raw_text, re.IGNORECASE)
-        recipient = re.search(r"To:\s*(.*)", raw_text, re.IGNORECASE)
-        subject = re.search(r"Subject:\s*(.*)", raw_text, re.IGNORECASE)
-        return_path = re.search(r"Return-Path:\s*<(.*)>", raw_text, re.IGNORECASE)
-        
-        # Pull defensive authentication checks
-        spf_fail = "spf=fail" in raw_text.lower()
-        dmarc_fail = "dmarc=fail" in raw_text.lower()
-        
-        # Extract embedded target URLs
-        urls = re.findall(r'https?://[^\s<>"]+', raw_text)
+def analyse_url(url: str, protected: list[str], report: Report) -> None:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return
+    if IP_RE.match(host):
+        report.add("URL_IP_HOST", 20, url, "Link points to a raw IP address; legitimate services use named hosts.")
+    if host.startswith("xn--") or ".xn--" in host:
+        report.add("URL_PUNYCODE", 15, url, "Punycode host can render as a lookalike of a trusted brand (homograph).")
+    if "@" in parsed.netloc:
+        report.add("URL_AT_CONFUSION", 20, url, "Text before '@' is ignored by browsers - the real host follows it.")
+    if registrable(host) in SHORTENERS:
+        report.add("URL_SHORTENER", 10, url, "Shortened link hides the true destination from the reader.")
+    tld = host.rsplit(".", 1)[-1]
+    if tld in RISKY_TLDS:
+        report.add("URL_RISKY_TLD", 10, url, f"'.{tld}' domains are cheap/disposable and over-represented in phishing.")
+    if host.count("-") >= 3:
+        report.add("URL_HYPHEN_HEAVY", 5, url, "Many hyphens often pad a brand name into an unrelated domain.")
+    if parsed.scheme == "http":
+        report.add("URL_PLAINTEXT_HTTP", 5, url, "Plain HTTP link - credentials entered there travel unencrypted.")
+    hit = lookalike(host, protected)
+    if hit:
+        report.add("URL_LOOKALIKE", 30, f"{host} imitates {hit}",
+                   "Domain is a near-miss / brand-embedding variant of a domain you protect.")
 
-        # Risk scoring logic
-        risk_score = 0
-        reasons = []
 
-        if spf_fail:
-            risk_score += 35
-            reasons.append("- Cryptographic Boundary Failure: SPF Record verification failed.")
-        if dmarc_fail:
-            risk_score += 35
-            reasons.append("- Cryptographic Boundary Failure: DMARC Policy enforcement mismatch.")
-        
-        # Check spoofing envelope anomalies
-        if sender and return_path:
-            sender_domain = sender.group(1)
-            return_domain = return_path.group(1)
-            # Simple check if the sender string domain matches return path
-            if return_domain.split('@')[-1] not in sender_domain:
-                risk_score += 20
-                reasons.append("- Spoofing Indicator: Visible 'From' domain differs from actual tracking 'Return-Path'.")
+def parse_auth(value: str) -> dict:
+    out = {}
+    for mech in ("spf", "dkim", "dmarc"):
+        m = re.search(rf"\b{mech}=([a-z]+)", value or "", re.I)
+        if m:
+            out[mech] = m.group(1).lower()
+    return out
 
-        if len(urls) > 0:
-            risk_score += 10
-            reasons.append(f"- Payload Link Density: Found {len(urls)} active URLs inside body content.")
 
-        # Establish Threat Rating Verdict
-        verdict = "BENIGN (Low Risk Configuration)"
-        if risk_score >= 65:
-            verdict = "CRITICAL / MALICIOUS PHISHING ATTEMPT"
-        elif risk_score >= 30:
-            verdict = "SUSPICIOUS PROFILE / HIGH RISK INDICATORS"
+def analyse_email(raw: bytes, protected: list[str]) -> Report:
+    msg = BytesParser(policy=policy.default).parsebytes(raw)
+    report = Report()
+    for name in ("From", "Reply-To", "Return-Path", "Subject", "Date"):
+        if msg[name]:
+            report.headers[name] = str(msg[name])
+    report.auth = parse_auth(str(msg["Authentication-Results"] or ""))
+    for mech, pts in (("spf", 25), ("dkim", 15), ("dmarc", 25)):
+        result = report.auth.get(mech)
+        if result in ("fail", "softfail", "permerror"):
+            report.add(f"AUTH_{mech.upper()}_FAIL", pts, f"{mech}={result}",
+                       f"{mech.upper()} did not authenticate the sender - a core spoofing signal.")
+        elif result is None:
+            report.add(f"AUTH_{mech.upper()}_MISSING", 5, f"no {mech} result",
+                       f"No {mech.upper()} result recorded; treat sender identity as unverified.")
+    from_dom = domain_of(report.headers.get("From", ""))
+    for hdr, code in (("Return-Path", "ENVELOPE_MISMATCH"), ("Reply-To", "REPLY_TO_DIVERGES")):
+        other = domain_of(report.headers.get(hdr, ""))
+        if from_dom and other and registrable(other) != registrable(from_dom):
+            report.add(code, 20, f"From domain {from_dom} vs {hdr} domain {other}",
+                       "Replies/bounces go somewhere other than the visible sender's domain.")
+    display, _ = parseaddr(report.headers.get("From", ""))
+    if display and from_dom:
+        low = display.lower()
+        for brand in BRAND_WORDS:
+            if brand in low and brand.replace(" ", "") not in from_dom.replace("-", ""):
+                report.add("DISPLAY_NAME_IMPERSONATION", 20,
+                           f"Display name '{display}' but domain {from_dom}",
+                           "Display name borrows a trusted brand the sending domain does not match.")
+                break
+    hit = lookalike(from_dom, protected) if from_dom else None
+    if hit:
+        report.add("SENDER_LOOKALIKE", 30, f"{from_dom} imitates {hit}",
+                   "Sender domain is a near-miss of a domain you protect.")
+    body_parts = []
+    if msg.is_multipart():
+        for part in msg.walk():
+            fn = part.get_filename()
+            if fn:
+                ext = "." + fn.rsplit(".", 1)[-1].lower() if "." in fn else ""
+                if ext in RISKY_EXT:
+                    report.add("RISKY_ATTACHMENT", 20, fn,
+                               f"'{ext}' attachments are a common malware / credential-harvest carrier.")
+            if part.get_content_type() == "text/plain":
+                try:
+                    body_parts.append(part.get_payload(decode=True).decode(errors="replace"))
+                except Exception:
+                    pass
+    else:
+        payload = msg.get_payload(decode=True)
+        body_parts.append(payload.decode(errors="replace") if payload else str(msg.get_payload()))
+    body = "\n".join(body_parts)
+    subject = report.headers.get("Subject", "")
+    text = (subject + "\n" + body).lower()
+    hits = [w for w in URGENCY if w in text]
+    if hits:
+        report.add("URGENCY_LANGUAGE", min(5 * len(hits), 15), ", ".join(hits),
+                   "Pressure language pushes the reader to act before checking.")
+    report.urls = URL_RE.findall(body)
+    for url in report.urls:
+        analyse_url(url, protected, report)
+    return finish(report)
 
-        # Build clean visual report
-        report = []
-        report.append("==================================================")
-        report.append(f"          PHISHXRAY INCIDENT VERDICT: \n  {verdict}")
-        report.append("==================================================")
-        report.append(f"\n[+] Cumulative Threat Score: {risk_score}/100")
-        report.append(f"[+] Isolated Links Discovered: {len(urls)}")
-        for u in urls[:3]:
-            report.append(f"    -> Target URL: {u}")
-            
-        report.append("\n[+] Envelope Metadata Matrix:")
-        report.append(f"    From:    {sender.group(1) if sender else 'Unknown'}")
-        report.append(f"    To:      {recipient.group(1) if recipient else 'Unknown'}")
-        report.append(f"    Subject: {subject.group(1) if subject else 'No Subject'}")
-        
-        if len(reasons) > 0:
-            report.append("\n[!] Triggered Risk Identifiers:")
-            for reason in reasons:
-                report.append(reason)
-        else:
-            report.append("\n[+] No immediate heuristic risk behaviors flagged.")
 
-        # Output to screen interface
-        self.output_area.delete("1.0", tk.END)
-        self.output_area.insert(tk.END, "\n".join(report))
+def finish(report: Report) -> Report:
+    report.score = min(100, sum(f.points for f in report.findings))
+    report.verdict = ("CRITICAL" if report.score >= 65 else
+                      "SUSPICIOUS" if report.score >= 35 else
+                      "LOW" if report.score >= 10 else "MINIMAL")
+    report.findings.sort(key=lambda f: -f.points)
+    return report
+
+
+DEMO_EMAIL = b"""From: PayPal Security Team <alert@paypa1-secure.xyz>
+Reply-To: help@secure-bank-update.xyz
+Return-Path: <bounce@c2-server.example>
+To: analyst@example.com
+Subject: URGENT: Account suspended - verify now within 24 hours
+Authentication-Results: mx.example.com; spf=fail dkim=none dmarc=fail
+Content-Type: text/plain; charset=utf-8
+
+Unusual activity detected. Confirm your identity immediately:
+http://185.220.101.4@paypa1-secure.xyz/login
+Mirror: https://bit.ly/3xAmPle
+"""
+
+
+def render(report: Report) -> str:
+    lines = [f"PhishXray verdict: {report.verdict}  (score {report.score}/100)"]
+    if report.headers:
+        lines.append("Headers: " + "; ".join(f"{k}={v}" for k, v in report.headers.items()))
+    if report.auth:
+        lines.append("Authentication: " + ", ".join(f"{k}={v}" for k, v in report.auth.items()))
+    if report.urls:
+        lines.append(f"URLs found: {len(report.urls)}")
+        lines += [f"  - {u}" for u in report.urls]
+    if report.findings:
+        lines.append("Findings (highest first):")
+        for f in report.findings:
+            lines.append(f"  [+{f.points:>2}] {f.code}: {f.detail}")
+            lines.append(f"        {f.explanation}")
+    else:
+        lines.append("No indicators found. Absence of indicators is not proof of safety.")
+    lines.append("Next step: verify via a known channel; do not click links in the message.")
+    return "\n".join(lines)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="PhishXray phishing email/URL triage (offline)")
+    ap.add_argument("file", nargs="?", help=".eml file, or - for stdin")
+    ap.add_argument("--url", help="analyse a single URL instead of an email")
+    ap.add_argument("--protected", action="append", default=[],
+                    help="domain you protect, for lookalike checks (repeatable)")
+    ap.add_argument("--demo", action="store_true", help="run on the built-in synthetic sample")
+    ap.add_argument("--json", action="store_true", help="machine-readable output")
+    args = ap.parse_args(argv)
+    protected = args.protected or ["paypal.com", "example-bank.com"]
+    if args.url:
+        report = Report(urls=[args.url])
+        analyse_url(args.url, protected, report)
+        finish(report)
+    elif args.demo:
+        report = analyse_email(DEMO_EMAIL, protected)
+    elif args.file == "-":
+        report = analyse_email(sys.stdin.buffer.read(), protected)
+    elif args.file:
+        with open(args.file, "rb") as fh:
+            report = analyse_email(fh.read(), protected)
+    else:
+        ap.print_help()
+        return 2
+    print(json.dumps(asdict(report), indent=2) if args.json else render(report))
+    return 0 if report.score < 65 else 1
+
 
 if __name__ == "__main__":
-    app_window = tk.Tk()
-    engine = PhishXrayUI(app_window)
-    app_window.mainloop()
+    raise SystemExit(main())
