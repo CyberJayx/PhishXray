@@ -1,0 +1,23 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>PhishXray</title><style>body{font-family:system-ui,sans-serif;background:#0f141c;color:#e6edf3;margin:0;padding:24px}h1{font-size:20px}.card{background:#161d26;border:1px solid #26313f;border-radius:10px;padding:16px;margin:12px 0}textarea,input,select{width:100%;background:#0b0f16;color:#e6edf3;border:1px solid #26313f;border-radius:6px;padding:8px;box-sizing:border-box}button{background:#38bdf8;border:0;border-radius:6px;padding:9px 16px;font-weight:700;cursor:pointer}pre{white-space:pre-wrap}.badge{display:inline-block;padding:2px 8px;border-radius:99px;background:#26313f;margin-right:6px}.p1{background:#7f1d1d}.p2{background:#7c2d12}.ok{color:#a7f3d0}.bad{color:#fca5a5}small{color:#8b98a9}</style></head><body><h1>PhishXray - offline email triage</h1><p><small>Runs entirely in your browser. Nothing is uploaded. Paste a raw email or use the synthetic sample. Full engine: <code>phish_xray.py</code>.</small></p>
+<div class=card><textarea id=in rows=12>From: PayPal Security Team &lt;alert@paypa1-secure.xyz&gt;
+Reply-To: help@secure-bank-update.xyz
+Subject: URGENT: Account suspended - verify now within 24 hours
+Authentication-Results: mx.example.com; spf=fail dkim=none dmarc=fail
+
+Unusual activity. Confirm your identity: http://paypa1-secure.xyz/login</textarea>
+<p><button onclick=run()>Analyse</button></p><pre id=out></pre></div><script>function run(){const t=document.getElementById('in').value,low=t.toLowerCase();let s=0,f=[];
+const add=(p,m)=>{s+=p;f.push('[+'+p+'] '+m)};
+if(low.includes('spf=fail'))add(25,'SPF failed - sender not authorised for its domain');
+if(low.includes('dmarc=fail'))add(25,'DMARC failed - visible From not aligned/authenticated');
+if(low.includes('dkim=none')||low.includes('dkim=fail'))add(15,'DKIM missing/failed');
+const from=(t.match(/From:.*@([\w.-]+)/i)||[])[1],reply=(t.match(/Reply-To:.*@([\w.-]+)/i)||[])[1];
+if(from&&reply&&from!==reply)add(20,'Reply-To domain ('+reply+') differs from From domain ('+from+')');
+if(/paypal|microsoft|apple|amazon|bank/i.test(t.split('\n')[0])&&from&&!/paypal|microsoft|apple|amazon/.test(from))add(20,'Display name borrows a brand the domain does not match');
+const urls=t.match(/https?:\/\/[^\s<>"]+/g)||[];
+urls.forEach(u=>{const h=u.split('/')[2];if(/^\d+\.\d+\.\d+\.\d+$/.test(h))add(20,'URL uses raw IP host: '+u);
+if(/\.(xyz|top|click|zip|tk)(\/|$)/.test(u))add(10,'Risky TLD in URL: '+u);
+if(u.startsWith('http://'))add(5,'Plain HTTP URL: '+u);
+if(/bit\.ly|tinyurl|t\.co/.test(u))add(10,'Shortened URL hides destination: '+u);});
+['urgent','verify now','account suspended','within 24 hours','confirm your identity'].forEach(w=>{if(low.includes(w))add(5,'Urgency language: "'+w+'"')});
+s=Math.min(100,s);const v=s>=65?'CRITICAL':s>=35?'SUSPICIOUS':s>=10?'LOW':'MINIMAL';
+document.getElementById('out').textContent='Verdict: '+v+' ('+s+'/100)\nURLs: '+urls.length+'\n'+(f.join('\n')||'No indicators found.')+'\nNext: verify via a known channel; do not click.';}run();</script></body></html>
